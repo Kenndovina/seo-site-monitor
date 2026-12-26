@@ -23,8 +23,10 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -199,7 +201,7 @@ class Fetcher:
         self.count = 0
 
     def get(self, url):
-        """Returns (status, headers, text). Status 0 means there was no answer."""
+        """Returns (status, headers, text). Status 0 means there was no answer, then the text is the reason."""
         wait = self.settings["seconds_between_requests"] - (time.monotonic() - self.last)
         if wait > 0:
             time.sleep(wait)
@@ -212,10 +214,14 @@ class Fetcher:
             with self.opener.open(request, timeout=self.settings["timeout_seconds"]) as answer:
                 return answer.status, answer.headers, self.decode(answer)
         except urllib.error.HTTPError as error:
+            try:
+                text = self.decode(error) if error.code >= 400 else ""  # the error page often says what is wrong
+            except Exception:
+                text = ""
             error.close()
-            return error.code, error.headers, ""
-        except Exception:  # timeout, DNS, dropped connection, an address that is not valid
-            return 0, {}, ""
+            return error.code, error.headers, text
+        except Exception as error:  # timeout, DNS, dropped connection, an address that is not valid
+            return 0, {}, str(getattr(error, "reason", error))
 
     @staticmethod
     def decode(answer):
@@ -606,6 +612,7 @@ def read_page(fetcher, url):
         record["redirect_end"] = steps_text(status, steps + 1, end)
         return record
     if status != 200:
+        record["_error"] = error_details(status, headers, html, fetcher.settings)  # only for the note, never compared or saved
         return record
     page = PageParser(fetcher.settings)
     page.feed(html)
@@ -674,6 +681,41 @@ def read_page(fetcher, url):
         "dead_anchors": sorted(link for link in links if link.startswith("#") and link[1:] not in page.ids | {"", "top"}),
     })
     return record
+
+
+### WHY A PAGE OR THE SITE IS DOWN
+### What: the title, H1 and first sentence of the error page, and when the server asks to come back (Retry-After).
+### Why:  "503, down for scheduled maintenance, back in 15 minutes" and a crash need a different reaction.
+def error_details(status, headers, html, settings=DEFAULTS):
+    if status == 0:
+        return f"Reason: {clean(html)[:200] or 'unknown'}."
+    html = html[:200000]
+    page, below = PageParser(settings), PageParser(settings)
+    page.feed(html)
+    page.flush()
+    below.feed(html[max(html.lower().find("</h1"), 0):] if page.h1s else html)  # the sentence under the H1 is the reason
+    below.flush()
+    words = dict.fromkeys(clean(text)[:200] for text in [page.title or ""] + page.h1s[:1] + [text for text in below.text if re.search(r"\w", text)][:1])
+    words = ", ".join(f'"{text}"' for text in words if text)
+    notes = [f"The error page says: {words}." if words else "The error page gives no reason."]
+    later = clean(headers.get("Retry-After"))
+    if re.fullmatch(r"[0-9]{1,7}", later):
+        seconds = int(later)
+        time_left = f"{seconds // 60} minutes" if seconds and seconds % 60 == 0 else f"{seconds} seconds"
+        notes.append(f"The server asks to come back in {time_left} (Retry-After: {later}).")
+    elif re.fullmatch(r"\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT", later):
+        notes.append(f"The server asks to come back at {later} (Retry-After).")
+    if status == 503:
+        notes.append("503 means a temporary stop: Google usually keeps the pages it knows for a while, but can drop them if it lasts for days.")
+    return " ".join(notes)
+
+
+def answers(records):
+    """What a group of pages answers, for example "503 on 12, 200 on 2 of 14 pages"."""
+    records = list(records)
+    end = lambda r: re.match(r"(no answer|\d+) after", r.get("redirect_end", "")) if is_error(r) else None
+    counts = Counter(f"{r['status'] or 'no answer'}" + (f" -> {end(r).group(1)}" if end(r) else "") for r in records)
+    return ", ".join(f"{answer} on {count}" for answer, count in counts.most_common()) + f" of {len(records)} pages"
 
 
 ### SITEMAP
@@ -933,6 +975,8 @@ def advice(field, url, old, record, pages):
             notes.append(f"The {FIELDS[other][0]} says noindex, and the stricter rule counts.")
         elif "" in closed_for(new) and {"index", "all"} & {word.strip() for word in record["sent"][other].lower().split(",")}:
             notes.append(f"The {FIELDS[other][0]} still says index, but the stricter rule counts.")
+    if field == "status" and is_error(record) and record.get("_error"):
+        notes.append(record["_error"])
     if field in ("status", "redirect_to") and record.get("redirect_end"):
         notes.append(f"The redirect ends with {record['redirect_end']}.")
     return " ".join(notes)
@@ -1033,17 +1077,20 @@ class Monitor:
                 self.log(f"NOT CONFIRMED  {url}  {FIELDS[field][0]}: second reading did not agree, no alert")
         return kept, second
 
-    def problem(self, key, text, alerts):
+    def problem(self, key, text, alerts, works="works", note=""):
         """One alert when a site-wide problem starts and one when it ends."""
-        known = self.state["problems"].get(key)
+        known, since = self.state["problems"].get(key), self.state.setdefault("problems_since", {})
+        if text:
+            self.state["problems"][key] = text  # the newest answer is the old value when the problem ends
         if text and not known:
-            self.state["problems"][key] = text
+            since[key] = now()
             alerts.append({"detected": now(), "level": "CRITICAL", "url": key, "field": "Availability",
-                           "old": "works", "new": text, "why": "Google cannot read it either.", "note": ""})
+                           "old": works, "new": text, "why": "Google cannot read it either.", "note": note})
         elif known and not text:
             del self.state["problems"][key]
+            started = since.pop(key, None)
             alerts.append({"detected": now(), "level": "IMPORTANT", "url": key, "field": "Availability",
-                           "old": known, "new": "works", "why": "The problem is over.", "note": ""})
+                           "old": known, "new": works, "why": "The problem is over.", "note": f"It was first seen at {started}." if started else ""})
 
     def run(self):
         started, s, pages = time.monotonic(), self.settings, self.state["pages"]
@@ -1070,14 +1117,21 @@ class Monitor:
             return len([1 for r in found.values() if is_error(r)]) > len(found) / 2
         if down():
             time.sleep(s["error_wait_seconds"])
-            found = {url: read_page(self.fetcher, url) for url in found}
+            if problem:  # the sitemap was down together with the pages: it can work again by now
+                again, problem = read_sitemap(self.fetcher, s["sitemap_url"])
+                listed = listed if problem else again
+            found = {url: read_page(self.fetcher, url) for url in dict.fromkeys(list(listed) + list(found))}
         if down():
+            text = answers(found.values())
+            reasons = [r for r in found.values() if is_error(r) and r.get("_error")]
+            reasons = [r for r in reasons if r["status"]] or reasons  # an error page tells more than no answer
+            reason = Counter(r["_error"] for r in reasons).most_common(1)[0][0] if reasons else ""
+            self.log(f"{'STOPPED  first check needs a working site' if first_run else 'SITE DOWN'}  {text}. {reason}".rstrip())
             if first_run:
-                self.log("STOPPED  first check needs a working site")
                 return False
-            self.problem(s["site_url"], "most pages do not answer", alerts)
+            self.problem(s["site_url"], text, alerts, answers(pages.values()), reason)
             return self.finish(alerts, logged, len(found), started)
-        self.problem(s["site_url"], None, alerts)
+        self.problem(s["site_url"], None, alerts, answers(found.values()))
         self.problem(s["sitemap_url"], problem, alerts)
 
         outside = self.read_outside(found)
@@ -1407,6 +1461,8 @@ def write_email(alerts, site):
     top = next(iter(groups.values()))[0]
     path = urlsplit(top["url"]).path or "/"
     subject = f"[{top['level']}] {top['field']} changed on {path}"
+    if top["field"] == "Availability" and len(top["new"]) < 60:
+        subject += f": {top['new']}"
     if len(alerts) > 1:
         subject += f" and {len(alerts) - 1} more"
     blocks = []

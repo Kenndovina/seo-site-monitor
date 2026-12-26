@@ -59,7 +59,7 @@ class FakeSite:
             finally:
                 self.pages[path], self.once[path] = real, later
         if self.dead:
-            return 503, [], "down"
+            return self.dead if isinstance(self.dead, tuple) else (503, [], "down")
         if path == "/robots.txt":
             return self.robots_status, [], f"# generated {random.random()}\n{self.robots}"
         if path == "/sitemap.xml":
@@ -266,6 +266,60 @@ class MonitorTest(unittest.TestCase):
         self.site.dead = True
         self.expect(("/", "Availability"))
         self.site.dead = False
+        self.expect(("/", "Availability"))
+
+    MAINTENANCE = (503, [("Retry-After", "900"), ("Content-Type", "text/html; charset=utf-8")],
+                   "<html><head><title>Down for maintenance</title></head><body><p>Demo</p><h1>We&#39;ll be back <b>soon</b></h1>"
+                   "<p>Planned work until 6:00.</p></body></html>")
+
+    def test_site_down_says_the_code_and_the_reason(self):
+        self.site.pages["/e"].update(status=301, location="/")
+        self.check()
+        self.site.dead = self.MAINTENANCE
+        self.assertEqual(self.check(), {("/", "Availability")})
+        self.assertEqual(len(self.alerts), 1)
+        alert = self.alerts[0]
+        self.assertEqual((alert["level"], alert["old"], alert["new"]), ("CRITICAL", "200 on 6, 301 on 1 of 7 pages", "503 on 7 of 7 pages"))
+        for words in ('"Down for maintenance", "We\'ll be back soon", "Planned work until 6:00."', "in 15 minutes (Retry-After: 900)", "temporary stop"):
+            self.assertIn(words, alert["note"])
+        self.assertIn("503 on 7 of 7 pages", monitor.write_email(self.alerts, "x")[0])
+        self.site.dead = (500, [], "")  # still down, but in another way: no second alert, the end names the last answer
+        self.assertEqual(self.check(), set())
+        self.site.dead = False
+        self.assertEqual(self.check(), {("/", "Availability")})
+        self.assertEqual((self.alerts[0]["old"], self.alerts[0]["new"]), ("500 on 7 of 7 pages", "200 on 6, 301 on 1 of 7 pages"))
+        self.assertIn("It was first seen at 20", self.alerts[0]["note"])
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_site_that_works_again_during_the_check(self):
+        """The sitemap was read while the site was down. Without a new reading that would be a late, wrong alert."""
+        self.site.dead, self.settings["error_wait_seconds"] = self.MAINTENANCE, 7
+        self.site.pages["/new"] = dict(self.site.pages["/b"], canonical="/new")
+        self.site.sitemap.append("/new")
+        self.site.pages["/a"]["links"] = ["/", "/a", "/help", "/new"]
+        def wait(seconds):
+            if seconds == 7:
+                self.site.dead = False
+        with mock.patch.object(monitor.time, "sleep", wait):
+            self.assertEqual(self.check(), {("/new", "In the sitemap")})
+        self.settings["error_wait_seconds"] = 0
+        self.assertEqual(self.check(), set())
+
+    def test_one_page_down_says_the_reason(self):
+        self.site.pages["/a"]["status"] = 500
+        self.check()
+        self.assertIn("The error page gives no reason.", self.alerts[0]["note"])
+        self.assertIn("timed out", monitor.error_details(0, {}, "timed out"))
+        self.assertIn('says: "Planned work"', monitor.error_details(503, {}, "<!-- <h1>Old</h1> --><p>Planned work</p>"))
+        self.assertIn("in 90 seconds", monitor.error_details(503, {"Retry-After": "90"}, ""))
+        for odd in ("9" * 400, "tomorrow", "", None):
+            self.assertNotIn("come back", monitor.error_details(503, {"Retry-After": odd}, "<h1>" * 50000))
+        self.assertIn("at Sun, 27 Dec 2026 06:00:00 GMT", monitor.error_details(503, {"Retry-After": "Sun, 27 Dec 2026 06:00:00 GMT"}, ""))
+
+    def test_outage_that_started_with_an_older_version(self):
+        older = monitor.Monitor(self.settings)
+        older.state["problems"][self.settings["site_url"]] = "most pages do not answer"
+        older.save()
         self.expect(("/", "Availability"))
 
     def test_broken_sitemap_does_not_mean_deleted_pages(self):
