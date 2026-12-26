@@ -70,6 +70,8 @@ Why 15 minutes: a site can change several times a day, so a change is found soon
 4. An error (no answer, 429 or 5xx) gets a third reading 120 seconds later. New broken links are read again in the same way.
 5. The new value becomes the confirmed state, so each change is reported once.
 
+Index rules are compared by meaning, but the alert shows the exact words of the site, for example `(no header)` before and `noindex` now. So `index,follow` rewritten as `index, follow` sends nothing, and a real change can be found on the site by the same words. If the meta tag and the header disagree, the note says that the stricter rule counts.
+
 One cause gives one alert: a page that turns into a 404 does not also report a missing title, and the same change on many pages is one block in the email with a list of the pages. If more than half of the pages fail together, that is one "site is down" alert. If the sitemap cannot be read, its pages are not reported as removed.
 
 A deleted page and the sitemap are read together:
@@ -105,7 +107,7 @@ If an email fails, the alert stays in a queue and is sent with the next check.
 ## Files
 
 - `monitor.py`: the monitor
-- `test_monitor.py`: 64 tests on a fake site with planned changes and constant noise. Run: `python test_monitor.py`
+- `test_monitor.py`: 71 tests on a fake site with planned changes and constant noise. Run: `python test_monitor.py`
 - `config.example.json`: the settings
 - `data/monitor.log`: what happened in every check
 - `data/alerts.jsonl`: every alert

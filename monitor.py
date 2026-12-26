@@ -329,7 +329,7 @@ class PageParser(HTMLParser):
             elif name == "description" and self.description is None:
                 self.description = clean(a.get("content"))
             elif name == "viewport":
-                self.viewport = clean(a.get("content")).lower()
+                self.viewport = clean(a.get("content"))
             elif a.get("http-equiv", "").lower() == "refresh" and not self.noscript:  # in noscript it is not for normal browsers
                 self.refresh = self.refresh or a.get("content", "")
             elif name.startswith(("og:", "twitter:")):
@@ -631,9 +631,14 @@ def read_page(fetcher, url):
     else:
         match = "no, only in schema: " + ("; ".join(sorted(marked - questions)) or "-") \
                 + " / only on page: " + ("; ".join(sorted(questions - marked)) or "-")
+    rules_in_header = headers.get_all("X-Robots-Tag") or []
+    record["sent"] = {  # see OLD AND NEW VALUE
+        "robots_meta": " | ".join(("" if bot == "robots" else f"{bot}: ") + (clean(text) or "(empty)") for bot, text in page.robots) or "(no tag)",
+        "x_robots_tag": " | ".join(clean(value) or "(empty)" for value in rules_in_header) or "(no header)",
+        "viewport": MISSING if page.viewport is None else page.viewport or "(empty)"}
     record.update({
         "robots_meta": directives(page.robots),
-        "x_robots_tag": directives([("", value) for value in headers.get_all("X-Robots-Tag") or []]),
+        "x_robots_tag": directives([("", value) for value in rules_in_header]),
         "canonical": " | ".join(sorted(canonicals)) or MISSING,
         "title": page.title or MISSING,
         "h1": " | ".join(h for h in page.h1s if h) or MISSING,
@@ -641,7 +646,7 @@ def read_page(fetcher, url):
         "hidden": hidden_parts(page),
         "nofollow": sorted(x for x in {link_target(url, base, link) for link in page.nofollow}
                            - {link_target(url, base, link) for link in page.followed} if x.startswith("/")),
-        "viewport": MISSING if page.viewport is None else "for phones" if "device-width" in page.viewport else page.viewport or "(empty)",
+        "viewport": MISSING if page.viewport is None else "for phones" if "device-width" in page.viewport.lower() else page.viewport.lower() or "(empty)",
         "hreflang": ", ".join(f"{lang} {full_url(base, link)}" for lang, link in sorted(page.hreflang)) or "(none)",
         "schema_types": types,
         "words": page.words,
@@ -834,11 +839,17 @@ def is_error(record):
 ### CRITICAL:  the page can leave Google or cannot be used (error, noindex, redirect, wrong canonical, robots.txt).
 ### IMPORTANT: it can change rankings or clicks (title, H1, hidden content, follow rules, broken links).
 ### NOTICE:    good to know soon (new page, FAQ, schema, hreflang).
+def closed_for(rules):
+    """The crawlers that may not index the page, "" is everybody: "index, follow | googlebot: noindex" gives googlebot."""
+    found = {re.fullmatch(r"(?:([a-z][\w-]*): )?noindex\b.*", part) for part in str(rules).split(" | ")}
+    return {match.group(1) or "" for match in found if match}
+
+
 def level_of(field, url, old, new):
     if field == "status":
         return "CRITICAL" if new != 200 else "IMPORTANT"
     if field in ("robots_meta", "x_robots_tag"):
-        return "CRITICAL" if "noindex" in str(new) and "noindex" not in str(old) else "IMPORTANT"
+        return "CRITICAL" if "" not in closed_for(old) and closed_for(new) - closed_for(old) else "IMPORTANT"
     if field == "canonical":
         return "CRITICAL" if new != full_url(url, url) else "IMPORTANT"
     if field == "in_sitemap":
@@ -856,7 +867,14 @@ def level_of(field, url, old, new):
     return "NOTICE" if field in ("outside", "schema_types", "hreflang", "faq", "faq_schema", "schema_unseen") else "IMPORTANT"
 
 
+### OLD AND NEW VALUE
+### What: index rules and the viewport are compared by meaning, but the alert shows what the site really sent:
+###       "(no header)" and "noindex", not "index, follow" and "noindex, follow".
+### Why:  "index,follow" and "index, follow" are the same rule, so that is not a change. But a person who looks
+###       for the mistake must find the same words on the site.
 def show(field, value, record):
+    if field in ("robots_meta", "x_robots_tag", "viewport"):
+        return record.get("sent", {}).get(field) or str(value)
     if field == "status":
         if value == 0:
             return "no answer"
@@ -907,11 +925,23 @@ def advice(field, url, old, record, pages):
         notes.append(f"The canonical points to a page that answers {pages[new]['status']}.")
     if field in ("canonical", "hreflang") and record["hreflang"] != "(none)" and record["canonical"] not in record["hreflang"].replace(",", "").split():
         notes.append("Hreflang does not name the canonical address, so the two disagree.")
-    if field in ("robots_meta", "x_robots_tag") and "noindex" in new and old["in_sitemap"] == "yes":
+    if field in ("robots_meta", "x_robots_tag") and closed_for(new) and old["in_sitemap"] == "yes":
         notes.append("The page is still in the sitemap.")
+    if field in ("robots_meta", "x_robots_tag"):
+        other = "x_robots_tag" if field == "robots_meta" else "robots_meta"
+        if "" in closed_for(record[other]):
+            notes.append(f"The {FIELDS[other][0]} says noindex, and the stricter rule counts.")
+        elif "" in closed_for(new) and {"index", "all"} & {word.strip() for word in record["sent"][other].lower().split(",")}:
+            notes.append(f"The {FIELDS[other][0]} still says index, but the stricter rule counts.")
     if field in ("status", "redirect_to") and record.get("redirect_end"):
         notes.append(f"The redirect ends with {record['redirect_end']}.")
     return " ".join(notes)
+
+
+def index_rules(record):
+    """The robots meta tag, plus the header if there is one: noindex in one of them is enough."""
+    header = record["sent"]["x_robots_tag"]
+    return record["sent"]["robots_meta"] + ("" if header == "(no header)" else f", X-Robots-Tag: {header}")
 
 
 ### SITEMAP AND STATUS TOGETHER
@@ -1078,6 +1108,8 @@ class Monitor:
                 pages[url] = {**to_save(record), "in_sitemap": "yes", "lastmod": listed[url], "first_seen": now()}
                 if record["status"] != 200:
                     self.log(f"ALREADY A PROBLEM  {url} is in the sitemap and answers {show('status', record['status'], record)}")
+                elif "" in closed_for(record["robots_meta"]) | closed_for(record["x_robots_tag"]):
+                    self.log(f"ALREADY A PROBLEM  {url} is in the sitemap, but it may not be indexed ({index_rules(record)})")
                 self.already_wrong(url, record)
                 continue
             if url not in pages:
@@ -1087,7 +1119,7 @@ class Monitor:
                         record = read_page(self.fetcher, url)
                     pages[url] = {**to_save(record), "in_sitemap": "yes", "lastmod": listed[url], "first_seen": now()}
                     note = f"Page answers {show('status', record['status'], record)}"
-                    note += f", robots: {record['robots_meta']}, title: {record['title']}" if record["status"] == 200 else ""
+                    note += f", robots: {index_rules(record)}, title: {record['title']}" if record["status"] == 200 else ""
                     alert = make_alert(url, "in_sitemap", {"in_sitemap": "no"}, {"in_sitemap": "yes"}, note)
                     if record["status"] != 200:
                         alert["level"] = "CRITICAL"  # the sitemap sends Google to an address that does not work
@@ -1096,11 +1128,12 @@ class Monitor:
             old, fields = pages[url], []
             if url in suspects:
                 fields, record = self.confirm(url, old, record, lambda u=url: read_page(self.fetcher, u))
+                known = {**old, "in_sitemap": place if url in moved else old["in_sitemap"]}
                 gone = [f for f in AMOUNTS if f in fields]
                 for field in fields:
                     if field in gone[1:] or (field == "schema_unseen" and "words" in gone):
                         continue  # the same content left the page: one alert, the rest is in its note
-                    alert = make_alert(url, field, old, record, advice(field, url, old, record, pages))
+                    alert = make_alert(url, field, old, record, advice(field, url, known, record, pages))
                     if field in gone:
                         more = [f"{old[f]} -> {show(f, record[f], record)}" for f in gone[1:]]
                         alert["note"] = join(alert["note"], f"Also: {', '.join(more)}." if more else "")
@@ -1127,6 +1160,9 @@ class Monitor:
             for field in CONTENT_FIELDS:  # a page that never answered 200 before, or a new kind of check
                 if field in record:
                     old.setdefault(field, record[field])
+            for field, text in record.get("sent", {}).items():  # the same meaning in other words: the next alert shows the newest words
+                if squeeze(old[field]) == squeeze(record[field]):
+                    old.setdefault("sent", {})[field] = text
             if url in listed:
                 if url in moved:
                     old["lastmod"] = listed[url]
@@ -1200,9 +1236,9 @@ class Monitor:
             found[url] = record
             pages[url] = {**to_save(record), "in_sitemap": "no", "lastmod": MISSING, "first_seen": now()}
             if silent:
-                self.log(f"OUTSIDE THE SITEMAP  {url} is {'linked' if linked else 'named in the code of another page'}, so it is watched too ({record['robots_meta']})")
+                self.log(f"OUTSIDE THE SITEMAP  {url} is {'linked' if linked else 'named in the code of another page'}, so it is watched too ({index_rules(record)})")
             else:
-                alerts.append(make_alert(url, "outside", {"outside": "not linked"}, {"outside": f"200, {record['robots_meta']}"},
+                alerts.append(make_alert(url, "outside", {"outside": "not linked"}, {"outside": f"200, {index_rules(record)}"},
                                          f"Title: {record['title']}." + ("" if linked else " No page links to it (orphan), it is only named in a canonical, hreflang, og:url or schema.")))
         self.state["outside_checked"] = True
 

@@ -9,6 +9,7 @@ import random
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -325,7 +326,81 @@ class MonitorTest(unittest.TestCase):
         self.expect(("/a", "Robots meta tag"), ("/b", "X-Robots-Tag header"), ("/c", "X-Robots-Tag header"))
         self.site.pages["/a"].update(head="", robots="noindex")  # now it is for everybody: also a change
         self.assertEqual(self.check(), {("/a", "Robots meta tag")})
-        self.assertEqual(self.alerts[0]["old"], "index, follow | googlebot: noindex, follow")
+        self.assertEqual((self.alerts[0]["level"], self.alerts[0]["old"], self.alerts[0]["new"]),
+                         ("CRITICAL", "index, follow | googlebot: noindex", "noindex"))
+        self.site.pages["/a"].update(robots="index", head='<meta name="googlebot" content="noindex">')  # better than before
+        self.check()
+        self.assertEqual(self.alerts[0]["level"], "IMPORTANT")
+
+    def test_old_and_new_are_the_words_of_the_site(self):
+        self.site.pages["/a"]["header"] = "noindex"
+        self.site.pages["/b"]["robots"] = None
+        self.expect(("/a", "X-Robots-Tag header"))
+        self.assertEqual((self.alerts, self.logged()), ([], []))
+        self.site.pages["/a"]["header"] = None
+        self.site.pages["/b"]["robots"] = "NONE"
+        self.check()
+        shown = {(a["field"], a["level"], a["old"], a["new"]) for a in self.alerts}
+        self.assertEqual(shown, {("X-Robots-Tag header", "IMPORTANT", "noindex", "(no header)"), ("Robots meta tag", "CRITICAL", "(no tag)", "NONE")})
+
+    def test_new_words_with_the_same_meaning_are_kept_for_the_next_alert(self):
+        self.site.pages["/a"]["robots"] = "INDEX,FOLLOW"
+        self.expect()
+        self.site.once["/a"] = [dict(robots="noindex")]  # only one reading: not confirmed, so not the old value of the next alert
+        self.expect()
+        self.site.pages["/a"]["robots"] = "noindex,follow"
+        self.check()
+        self.assertEqual([(a["old"], a["new"]) for a in self.alerts], [("INDEX,FOLLOW", "noindex,follow")])
+        self.site.pages["/b"]["header"] = "max-snippet: 20"
+        self.check()
+        self.site.pages["/b"]["header"] = "max-snippet:20"
+        self.expect()
+        self.site.pages["/b"]["header"] = "max-snippet:0"
+        self.check()
+        self.assertEqual([(a["old"], a["new"]) for a in self.alerts], [("max-snippet:20", "max-snippet:0")])
+
+    def test_saved_state_from_before_the_exact_words(self):
+        def older():
+            fresh = monitor.Monitor(self.settings)
+            for page in fresh.state["pages"].values():
+                page.pop("sent", None)
+            fresh.save()
+        older()
+        self.expect()
+        self.site.pages["/a"]["header"] = "noindex"
+        self.check()
+        self.assertEqual((self.alerts[0]["old"], self.alerts[0]["new"]), ("(no header)", "noindex"))
+        older()
+        self.site.pages["/a"]["header"] = None  # a change at the very first check after the update
+        self.check()
+        self.assertEqual((self.alerts[0]["old"], self.alerts[0]["new"]), ("noindex, follow", "(no header)"))
+
+    def test_meta_tag_and_header_that_disagree(self):
+        self.site.pages["/a"]["header"] = "noindex"
+        self.check()
+        self.assertIn("The Robots meta tag still says index, but the stricter rule counts.", self.alerts[0]["note"])
+        self.site.pages["/a"]["robots"] = "nofollow"
+        self.check()
+        self.assertIn("The X-Robots-Tag header says noindex, and the stricter rule counts.", self.alerts[0]["note"])
+
+    def test_new_page_that_is_closed_only_by_the_header(self):
+        self.site.pages["/new"] = dict(self.site.pages["/b"], canonical="/new", header="noindex")
+        self.site.sitemap.append("/new")
+        self.check()
+        self.assertIn("X-Robots-Tag: noindex", next(a["note"] for a in self.alerts if a["field"] == "In the sitemap"))
+
+    def test_noindex_and_out_of_the_sitemap_together(self):
+        self.site.pages["/a"]["robots"] = "noindex"
+        self.site.sitemap.remove("/a")
+        self.check()
+        self.assertNotIn("still in the sitemap", next(a["note"] for a in self.alerts if a["field"] == "Robots meta tag"))
+
+    def test_noindex_before_the_first_check_is_in_the_log(self):
+        self.site.pages["/a"]["header"] = "noindex"
+        lines = []
+        with tempfile.TemporaryDirectory() as other, mock.patch.object(monitor.Monitor, "log", lambda self, text: lines.append(text)):
+            monitor.Monitor(dict(self.settings, data_dir=Path(other))).run()
+        self.assertIn("/a is in the sitemap, but it may not be indexed (index, follow, X-Robots-Tag: noindex)", "\n".join(lines))
 
     def test_canonical_that_moves_with_the_base_tag(self):
         self.site.pages["/a"].update(canonical="guide", head='<base href="/en/">')
@@ -557,7 +632,9 @@ class MonitorTest(unittest.TestCase):
         self.site.pages["/a"]["head"] = '<meta content="initial-scale=1,width=device-width,maximum-scale=5" name="viewport">'
         self.expect()
         self.site.pages["/a"]["head"] = ""
-        self.expect(("/a", "Mobile viewport"))
+        self.assertEqual(self.check(), {("/a", "Mobile viewport")})
+        self.assertIn("width=device-width", self.alerts[0]["old"])
+        self.expect()
 
     def test_link_texts_and_heading_levels_are_only_logged(self):
         a = self.site.pages["/a"]
