@@ -1,0 +1,10 @@
+{
+  "site_url": "https://example.com/",
+  "recipients": [
+    "seo-team@example.com"
+  ],
+  "sender": "monitor@example.com",
+  "smtp_host": "",
+  "smtp_port": 587,
+  "sendmail": ""
+}
